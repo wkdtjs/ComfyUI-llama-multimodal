@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import math
@@ -116,11 +117,15 @@ def _default_transport(
             return int(response.status), response.read()
     except HTTPError as exc:
         return int(exc.code), exc.read()
-    except (URLError, TimeoutError, socket.timeout) as exc:
+    except (URLError, OSError, http.client.HTTPException) as exc:
         reason = getattr(exc, "reason", exc)
-        raise BackendError(
-            f"Could not reach llama.cpp server: {_redact_text(str(reason))}"
-        ) from exc
+        detail = _redact_text(str(reason))
+        message = (
+            f"Could not reach llama.cpp server: {detail}"
+            if detail
+            else "Could not reach llama.cpp server."
+        )
+        raise BackendError(message) from exc
 
 
 def _request(
@@ -398,13 +403,28 @@ class LlamaCppServerSession:
         self._decision_vocab_size: int | None = None
         track_session(self)
 
-    def _verify_health(self) -> None:
-        health_body = _request(
-            url=_endpoint_url(self.url, "/health"),
-            method="GET",
-            timeout_seconds=10.0,
+    def _send_request(
+        self,
+        *,
+        endpoint: str,
+        method: str,
+        body: bytes | None = None,
+        timeout_seconds: float,
+    ) -> bytes:
+        return _request(
+            url=_endpoint_url(self.url, endpoint),
+            method=method,
+            body=body,
+            timeout_seconds=timeout_seconds,
             api_key=self._api_key,
             transport=self._transport,
+        )
+
+    def _verify_health(self) -> None:
+        health_body = self._send_request(
+            endpoint="/health",
+            method="GET",
+            timeout_seconds=10.0,
         )
         try:
             health = json.loads(health_body.decode("utf-8"))
@@ -507,13 +527,11 @@ class LlamaCppServerSession:
         )
 
         started = time.perf_counter()
-        response_body = _request(
-            url=_endpoint_url(self.url, "/v1/chat/completions"),
+        response_body = self._send_request(
+            endpoint="/v1/chat/completions",
             method="POST",
             body=body,
             timeout_seconds=_REQUEST_TIMEOUT_SECONDS,
-            api_key=self._api_key,
-            transport=self._transport,
         )
         elapsed = time.perf_counter() - started
         try:
@@ -606,7 +624,10 @@ class LlamaCppServerSession:
             raise InputNormalizationError(
                 "answers must contain between 2 and 26 items."
             )
-        if any(not isinstance(answer, str) or not answer.strip() for answer in answers):
+        if any(
+            not isinstance(answer, str) or not answer.strip()
+            for answer in answers
+        ):
             raise InputNormalizationError("answers must be non-empty strings.")
         if len(set(answers)) != len(answers):
             raise InputNormalizationError("answers must be unique.")
@@ -627,7 +648,8 @@ class LlamaCppServerSession:
                 token_id = self._decision_token_id(choice.target)
                 if token_id in token_to_answer:
                     raise BackendError(
-                        "Decision choice targets must map to distinct server token IDs."
+                        "Decision choice targets must map to distinct server "
+                        "token IDs."
                     )
                 token_to_answer[token_id] = choice.value
 
@@ -676,24 +698,24 @@ class LlamaCppServerSession:
             template_body = json.dumps(
                 template_request, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
-            template_response = _request(
-                url=_endpoint_url(self.url, "/apply-template"),
+            template_response = self._send_request(
+                endpoint="/apply-template",
                 method="POST",
                 body=template_body,
                 timeout_seconds=10.0,
-                api_key=self._api_key,
-                transport=self._transport,
             )
             try:
                 template = json.loads(template_response.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise BackendError(
-                    "llama.cpp server returned an invalid decision template response."
+                    "llama.cpp server returned an invalid decision template "
+                    "response."
                 ) from exc
             prompt = template.get("prompt") if isinstance(template, dict) else None
             if not isinstance(prompt, str) or not prompt:
                 raise BackendError(
-                    "llama.cpp server did not return a formatted decision prompt."
+                    "llama.cpp server did not return a formatted decision "
+                    "prompt."
                 )
 
             request = {
@@ -740,15 +762,13 @@ class LlamaCppServerSession:
                     presence_penalty=model_profile["presence_penalty"],
                 )
             started = time.perf_counter()
-            response_body = _request(
-                url=_endpoint_url(self.url, "/completion"),
+            response_body = self._send_request(
+                endpoint="/completion",
                 method="POST",
                 body=json.dumps(
                     request, ensure_ascii=False, separators=(",", ":")
                 ).encode("utf-8"),
                 timeout_seconds=_REQUEST_TIMEOUT_SECONDS,
-                api_key=self._api_key,
-                transport=self._transport,
             )
             elapsed = time.perf_counter() - started
             try:
@@ -775,8 +795,8 @@ class LlamaCppServerSession:
                 probability_steps = response.get("completion_probabilities")
             if not isinstance(probability_steps, list) or len(probability_steps) != 1:
                 raise BackendError(
-                    "llama.cpp server decision response must contain one token "
-                    "probability step."
+                    "llama.cpp server decision response must contain one "
+                    "token probability step."
                 )
             top_logprobs = probability_steps[0]
             if isinstance(top_logprobs, dict):
@@ -829,11 +849,13 @@ class LlamaCppServerSession:
                     for choice in choices
                 }
                 raise BackendError(
-                    "llama.cpp server did not return probability values for every "
-                    "decision choice."
-                    f" generated={generated!r}, missing_targets={missing_targets!r},"
+                    "llama.cpp server did not return probability values for "
+                    "every decision choice."
+                    f" generated={generated!r}, "
+                    f"missing_targets={missing_targets!r},"
                     f" expected_tokens={expected_tokens!r},"
-                    f" received_candidates={len(top_logprobs)}, vocab_size={vocab_size}"
+                    f" received_candidates={len(top_logprobs)}, "
+                    f"vocab_size={vocab_size}"
                 )
 
             ordered_choice_logprobs = [
@@ -850,7 +872,8 @@ class LlamaCppServerSession:
                 )
             max_logprob = max(ordered_choice_logprobs)
             weights = [
-                math.exp(logprob - max_logprob) for logprob in ordered_choice_logprobs
+                math.exp(logprob - max_logprob)
+                for logprob in ordered_choice_logprobs
             ]
             total = math.fsum(weights)
             if not math.isfinite(total) or total <= 0.0:
@@ -913,7 +936,9 @@ class LlamaCppServerSession:
         except (BackendError, InputNormalizationError):
             raise
         except Exception as exc:
-            raise BackendError(f"llama.cpp server decision failed: {exc}") from exc
+            raise BackendError(
+                f"llama.cpp server decision failed: {exc}"
+            ) from exc
 
     def systemone(
         self,
@@ -961,15 +986,13 @@ class LlamaCppServerSession:
                 _data_uri(item.mime_type, item.payload) for item in media.items
             ]
         started = time.perf_counter()
-        response_body = _request(
-            url=_endpoint_url(self.url, "/v1/systemone"),
+        response_body = self._send_request(
+            endpoint="/v1/systemone",
             method="POST",
-            body=json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode(
-                "utf-8"
-            ),
+            body=json.dumps(
+                request, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8"),
             timeout_seconds=_REQUEST_TIMEOUT_SECONDS,
-            api_key=self._api_key,
-            transport=self._transport,
         )
         elapsed = time.perf_counter() - started
         try:
@@ -1039,23 +1062,23 @@ class LlamaCppServerSession:
         if self._decision_vocab_size is not None:
             return self._decision_vocab_size
 
-        response_body = _request(
-            url=_endpoint_url(self.url, "/v1/models"),
+        response_body = self._send_request(
+            endpoint="/v1/models",
             method="GET",
             timeout_seconds=10.0,
-            api_key=self._api_key,
-            transport=self._transport,
         )
         try:
             response = json.loads(response_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BackendError(
-                "llama.cpp server returned an invalid decision model-info response."
+                "llama.cpp server returned an invalid decision model-info "
+                "response."
             ) from exc
         models = response.get("data") if isinstance(response, dict) else None
         if not isinstance(models, list) or not models:
             raise BackendError(
-                "llama.cpp server model-info response did not contain a data array."
+                "llama.cpp server model-info response did not contain a data "
+                "array."
             )
         matching_models = [
             item
@@ -1070,14 +1093,15 @@ class LlamaCppServerSession:
             model_info = models[0]
         else:
             raise BackendError(
-                "llama.cpp server model-info response did not identify this session's "
-                "model unambiguously."
+                "llama.cpp server model-info response did not identify this "
+                "session's model unambiguously."
             )
         metadata = model_info.get("meta")
         vocab_size = metadata.get("n_vocab") if isinstance(metadata, dict) else None
         if type(vocab_size) is not int or not 0 < vocab_size <= 2_147_483_647:
             raise BackendError(
-                "llama.cpp server model-info response is missing a valid meta.n_vocab."
+                "llama.cpp server model-info response is missing a valid "
+                "meta.n_vocab."
             )
         self._decision_vocab_size = vocab_size
         return vocab_size
@@ -1089,19 +1113,18 @@ class LlamaCppServerSession:
         body = json.dumps(
             {"content": target, "add_special": False}, separators=(",", ":")
         ).encode("utf-8")
-        response_body = _request(
-            url=_endpoint_url(self.url, "/tokenize"),
+        response_body = self._send_request(
+            endpoint="/tokenize",
             method="POST",
             body=body,
             timeout_seconds=10.0,
-            api_key=self._api_key,
-            transport=self._transport,
         )
         try:
             response = json.loads(response_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BackendError(
-                "llama.cpp server returned an invalid decision tokenization response."
+                "llama.cpp server returned an invalid decision tokenization "
+                "response."
             ) from exc
         tokens = response.get("tokens") if isinstance(response, dict) else None
         if (
@@ -1111,7 +1134,8 @@ class LlamaCppServerSession:
             or tokens[0] < 0
         ):
             raise BackendError(
-                f"Decision choice target {target!r} must tokenize to exactly one "
+                f"Decision choice target {target!r} must tokenize to exactly "
+                "one "
                 "valid server token."
             )
         self._decision_token_ids[target] = tokens[0]
@@ -1125,20 +1149,19 @@ class LlamaCppServerSession:
                 body = json.dumps({"model": self.model}, separators=(",", ":")).encode(
                     "utf-8"
                 )
-                response_body = _request(
-                    url=_endpoint_url(self.url, "/models/unload"),
+                response_body = self._send_request(
+                    endpoint="/models/unload",
                     method="POST",
                     body=body,
                     timeout_seconds=30.0,
-                    api_key=self._api_key,
-                    transport=self._transport,
                 )
                 if response_body:
                     try:
                         response = json.loads(response_body.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                         raise BackendError(
-                            "llama.cpp server returned an invalid model-unload response."
+                            "llama.cpp server returned an invalid model-unload "
+                            "response."
                         ) from exc
                     if not isinstance(response, dict):
                         raise BackendError(
@@ -1186,9 +1209,40 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
             raise InputNormalizationError("process must provide a close() method.")
         self._process = process
         self._process_closed = False
+        self._closing = False
         self._cleanup = cleanup
         self._reopen = reopen
         super().__init__(url=url, model=model, api_key=api_key, transport=transport)
+
+    def _send_request(
+        self,
+        *,
+        endpoint: str,
+        method: str,
+        body: bytes | None = None,
+        timeout_seconds: float,
+    ) -> bytes:
+        try:
+            return super()._send_request(
+                endpoint=endpoint,
+                method=method,
+                body=body,
+                timeout_seconds=timeout_seconds,
+            )
+        except BackendError as exc:
+            if getattr(self, "_closed", False) or getattr(self, "_closing", False):
+                raise BackendError(
+                    "The workflow-owned llama.cpp server session was closed "
+                    "before "
+                    f"completing the request: {exc}"
+                ) from exc
+            is_alive = getattr(self._process, "is_alive", None)
+            if callable(is_alive) and not is_alive():
+                raise BackendError(
+                    "The workflow-owned llama.cpp server process exited before "
+                    f"completing the request: {exc}"
+                ) from exc
+            raise
 
     def _ensure_open(self) -> None:
         prompt_epoch = current_prompt_epoch()
@@ -1204,7 +1258,9 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
         ):
             with self._close_lock:
                 is_alive_locked = getattr(self._process, "is_alive", None)
-                process_dead_locked = callable(is_alive_locked) and not is_alive_locked()
+                process_dead_locked = (
+                    callable(is_alive_locked) and not is_alive_locked()
+                )
                 if not self._closed and not process_dead_locked:
                     return
                 if not self._process_closed:
@@ -1236,6 +1292,7 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
                 self._api_key = api_key
                 self._process = process
                 self._process_closed = False
+                self._closing = False
                 self._cleanup = cleanup
                 self._closed = False
                 self._closed_epoch = None
@@ -1247,7 +1304,8 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
                 return
         if not self._closed and process_dead:
             raise BackendError(
-                "The workflow-owned llama.cpp server process exited unexpectedly."
+                "The workflow-owned llama.cpp server process exited "
+                "unexpectedly."
             )
         raise BackendError(
             "The llama.cpp server session has already been unloaded."
@@ -1258,6 +1316,7 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
             if self._closed:
                 return
             try:
+                self._closing = True
                 if not self._process_closed:
                     self._process.close()
                     self._process_closed = True
@@ -1265,8 +1324,10 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
                     self._cleanup()
                     self._cleanup = None
             except Exception:
+                self._closing = False
                 track_session(self)
                 raise
+            self._closing = False
             self._closed = True
             self._closed_epoch = current_prompt_epoch()
             untrack_session(self)
@@ -1298,7 +1359,8 @@ def probe_server_model_signature(
     models = response.get("data") if isinstance(response, dict) else None
     if not isinstance(models, list) or not models:
         raise BackendError(
-            "llama.cpp server model-info response did not contain a data array."
+            "llama.cpp server model-info response did not contain a data "
+            "array."
         )
     matching = [
         item for item in models if isinstance(item, dict) and item.get("id") == model
@@ -1309,7 +1371,8 @@ def probe_server_model_signature(
         entry = models[0]
     else:
         raise BackendError(
-            "llama.cpp server model-info response did not identify the model unambiguously."
+            "llama.cpp server model-info response did not identify the model "
+            "unambiguously."
         )
     return json.dumps(
         {"id": entry.get("id"), "meta": entry.get("meta")},

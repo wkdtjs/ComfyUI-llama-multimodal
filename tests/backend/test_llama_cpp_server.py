@@ -1,3 +1,4 @@
+import http.client
 import json
 import math
 from threading import RLock
@@ -485,3 +486,110 @@ def test_owned_server_session_closes_at_prompt_end(monkeypatch):
     assert process.closed is True
     assert session.closed is True
     assert session not in tracked
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected_detail"),
+    [
+        (ConnectionResetError(10054, "connection reset"), "connection reset"),
+        (
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            "Remote end closed connection without response",
+        ),
+    ],
+)
+def test_default_transport_wraps_socket_disconnects_in_backend_error(
+    monkeypatch, raised, expected_detail
+):
+    import backend.backends.llama_cpp_server as server_module
+
+    def failing_urlopen(_request, timeout):
+        raise raised
+
+    monkeypatch.setattr(server_module, "urlopen", failing_urlopen)
+
+    with pytest.raises(BackendError, match="Could not reach llama.cpp server") as exc:
+        server_module._default_transport(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "POST",
+            b"{}",
+            5.0,
+        )
+
+    assert expected_detail in str(exc.value)
+
+
+def test_owned_server_session_reports_close_and_exit_during_request(monkeypatch):
+    import backend.llama_cpp.llama_cpp_session_cleanup as cleanup_module
+
+    tracked = set()
+    monkeypatch.setattr(cleanup_module, "_sessions", tracked)
+    monkeypatch.setattr(cleanup_module, "_sessions_lock", RLock())
+
+    class Process:
+        def __init__(self):
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def close(self):
+            self.alive = False
+
+    process = Process()
+    session_ref = []
+
+    def transport_closed_mid_request(url, method, body, timeout):
+        if url.endswith("/health"):
+            return 200, b'{"status":"ok"}'
+        session_ref[0].close()
+        raise BackendError("Could not reach llama.cpp server: connection reset")
+
+    session = OwnedLlamaCppServerSession(
+        url="http://127.0.0.1:8080",
+        model="model-a",
+        process=process,
+        transport=transport_closed_mid_request,
+    )
+    session_ref.append(session)
+
+    with pytest.raises(
+        BackendError, match="session was closed before completing the request"
+    ):
+        session.generate(
+            system="",
+            prompt="hello",
+            media=MediaBundle(),
+            max_tokens=8,
+            seed=-1,
+            stop="",
+        )
+
+    process_exit = Process()
+
+    def transport_exited_mid_request(url, method, body, timeout):
+        if url.endswith("/health"):
+            return 200, b'{"status":"ok"}'
+        process_exit.alive = False
+        raise BackendError("Could not reach llama.cpp server: connection reset")
+
+    exited_session = OwnedLlamaCppServerSession(
+        url="http://127.0.0.1:8080",
+        model="model-a",
+        process=process_exit,
+        transport=transport_exited_mid_request,
+    )
+    try:
+        with pytest.raises(
+            BackendError, match="process exited before completing the request"
+        ):
+            exited_session.generate(
+                system="",
+                prompt="hello",
+                media=MediaBundle(),
+                max_tokens=8,
+                seed=-1,
+                stop="",
+            )
+    finally:
+        exited_session.close()
