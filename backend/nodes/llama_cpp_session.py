@@ -31,6 +31,9 @@ from ..core import (
 from ..llama_cpp.llama_cpp_runtime import (
     _llama_child_environment,
     _resolve_llama_executable,
+    _server_subcommand,
+    _strip_wrapping_quotes,
+    resolve_custom_llama_executable,
     start_owned_llama_server,
 )
 from .llama_cpp_compact import (
@@ -394,7 +397,7 @@ def _runtime_server_arguments(
 def _supports_reasoning_preserve(executable: str, *, internal: bool) -> bool:
     try:
         result = subprocess.run(
-            [executable, "server", "--help"],
+            [executable, *_server_subcommand(executable), "--help"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=5,
@@ -404,6 +407,21 @@ def _supports_reasoning_preserve(executable: str, *, internal: bool) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return b"--reasoning-preserve" in (result.stdout or b"")
+
+
+def _resolve_runtime_node_executable(
+    llama_cpp_path: Any,
+) -> tuple[str | None, str | None]:
+    raw_path = unwrap_optional_scalar("llama_cpp_path", llama_cpp_path, "")
+    if not isinstance(raw_path, str):
+        raise InputNormalizationError("llama_cpp_path must be a string.")
+    cleaned = _strip_wrapping_quotes(raw_path)
+    if cleaned:
+        try:
+            return resolve_custom_llama_executable(cleaned), "custom"
+        except ValueError as exc:
+            raise InputNormalizationError(str(exc)) from exc
+    return _resolve_llama_executable()
 
 
 class LlamaCppConnectSessionNode(io.ComfyNode):
@@ -663,6 +681,17 @@ class LlamaCppCreateRuntimeSessionNode(io.ComfyNode):
                 LlamaCppPrefillProfileType.Input("prefill_profile", optional=True),
                 io.Int.Input("n_ctx", default=8_192, min=512, max=1_048_576, step=512),
                 io.Boolean.Input("verbose", default=False, advanced=True),
+                io.String.Input(
+                    "llama_cpp_path",
+                    default="",
+                    optional=True,
+                    tooltip=(
+                        "Optional path to an externally built llama.cpp executable "
+                        "(llama / llama-server) or build/repo directory (e.g. "
+                        "llama.cpp or build/bin/Release). Leave empty to use the "
+                        "runtime setting, PATH, or internal installation."
+                    ),
+                ),
             ],
             outputs=[LlamaCppSessionType.Output("session", display_name="session")],
         )
@@ -673,9 +702,15 @@ class LlamaCppCreateRuntimeSessionNode(io.ComfyNode):
         model_path: Any = None,
         mmproj_path: Any = None,
         speculative: Any = None,
+        llama_cpp_path: Any = "",
         **_kwargs: Any,
     ) -> str:
-        executable, source = _resolve_llama_executable()
+        try:
+            executable, source = _resolve_runtime_node_executable(llama_cpp_path)
+            executable_signature: Any = path_stat_signature(executable)
+        except InputNormalizationError:
+            source = "custom_invalid"
+            executable_signature = str(llama_cpp_path)
         digest = fingerprint_digest(
             (
                 _gguf_inputs_fingerprint(
@@ -684,7 +719,7 @@ class LlamaCppCreateRuntimeSessionNode(io.ComfyNode):
                     speculative=speculative,
                 ),
                 source,
-                path_stat_signature(executable),
+                executable_signature,
             )
         )
         _logger.debug(
@@ -696,14 +731,16 @@ class LlamaCppCreateRuntimeSessionNode(io.ComfyNode):
     @classmethod
     def execute(cls, **values: Any) -> io.NodeOutput:
         _logger.debug("[llama-cache] CreateRuntimeSession.execute() starting server")
-        executable, source = _resolve_llama_executable()
+        llama_cpp_path = values.pop("llama_cpp_path", "")
+        executable, source = _resolve_runtime_node_executable(llama_cpp_path)
         if executable is None:
             raise RuntimeError(
-                "Could not find a 'llama' executable on PATH or in the completed "
-                "Internal llama.cpp runtime installation."
+                "Could not find a 'llama' executable in the configured external "
+                "llama.cpp path, on PATH, or in the completed Internal llama.cpp "
+                "runtime installation."
             )
 
-        internal = source == "internal"
+        internal = source in {"internal", "custom"}
         arguments, custom_chat_template, model = _runtime_server_arguments(
             **values,
             reasoning_preserve_supported=_supports_reasoning_preserve(

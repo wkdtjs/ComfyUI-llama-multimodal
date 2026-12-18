@@ -14,6 +14,7 @@ type RuntimeMessages = {
   restartFailureSummary: (projectName: string) => string
   restartFailureFallback: string
   pathAvailable: string
+  customAvailable: string
   internalInstallAvailable: string
   internalUpdateAvailable: string
   pathUnavailable: string
@@ -51,6 +52,7 @@ const messages: Record<string, RuntimeMessages> = {
       `${projectName} could not restart the internal llama.cpp daemon`,
     restartFailureFallback: "The daemon did not pass its health check.",
     pathAvailable: "Available on PATH",
+    customAvailable: "Using external llama.cpp build",
     internalInstallAvailable: "Unavailable (installable)",
     internalUpdateAvailable: "Older internal install (update available)",
     pathUnavailable: "Unavailable on both PATH and internal",
@@ -86,6 +88,7 @@ const messages: Record<string, RuntimeMessages> = {
       `${projectName} 내부 llama.cpp daemon을 재시작하지 못했습니다`,
     restartFailureFallback: "daemon이 헬스 체크를 통과하지 못했습니다.",
     pathAvailable: "PATH에서 사용 가능",
+    customAvailable: "외부 빌드 llama.cpp 사용 중",
     internalInstallAvailable: "내부 설치본을 설치해 사용 가능",
     internalUpdateAvailable: "내부 설치 버전이 오래되었습니다 (업데이트 가능)",
     pathUnavailable: "사용 불가",

@@ -470,3 +470,105 @@ def test_owned_server_startup_failure_closes_only_its_supervisor(monkeypatch):
         runtime._process,
         runtime._last_error,
     )
+
+
+def test_resolve_custom_llama_executable_handles_repo_dir_and_standalone_server(
+    monkeypatch, tmp_path
+):
+    repo_root = tmp_path / "llama.cpp"
+    release_dir = repo_root / "build" / "bin" / "Release"
+    release_dir.mkdir(parents=True)
+    exe_name = "llama.exe" if runtime.os.name == "nt" else "llama"
+    server_name = "llama-server.exe" if runtime.os.name == "nt" else "llama-server"
+    standalone = release_dir / server_name
+    standalone.write_bytes(b"server")
+    standalone.chmod(0o755)
+
+    assert runtime.resolve_custom_llama_executable(f'"{repo_root}"') == str(
+        standalone.resolve()
+    )
+    assert runtime._server_subcommand(str(standalone)) == ()
+
+    unified = release_dir / exe_name
+    unified.write_bytes(b"llama")
+    unified.chmod(0o755)
+
+    assert runtime.resolve_custom_llama_executable(str(repo_root)) == str(
+        unified.resolve()
+    )
+    assert runtime._server_subcommand(str(unified)) == ("server",)
+
+    monkeypatch.setattr(runtime, "_custom_executable_path", str(repo_root))
+    monkeypatch.setattr(
+        runtime,
+        "_path_llama_executable",
+        lambda: pytest.fail("custom executable path must take precedence over PATH"),
+    )
+    assert runtime._resolve_llama_executable() == (str(unified.resolve()), "custom")
+
+
+def test_owned_server_omits_server_subcommand_for_standalone_llama_server(monkeypatch):
+    ephemeral_port = 49174
+    server_args = ["--model", "C:/models/test.gguf", "--ctx-size", "4096"]
+    monkeypatch.setattr(runtime, "_ephemeral_loopback_port", lambda: ephemeral_port)
+    monkeypatch.setattr(runtime, "_server_ready", lambda _port: True)
+    monkeypatch.setattr(runtime, "_HEALTH_POLL_INTERVAL_SECONDS", 0.001)
+    launches = []
+
+    def popen(command, **kwargs):
+        launches.append((command, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
+
+    server = runtime.start_owned_llama_server(
+        "C:/llama/llama-server.exe", server_args, internal=True
+    )
+    server.close()
+
+    command = launches[0][0]
+    assert command[3:6] == [
+        "C:/llama/llama-server.exe",
+        "--host",
+        "127.0.0.1",
+    ]
+    assert command[6:8] == ["--port", str(ephemeral_port)]
+
+
+def test_update_runtime_settings_validates_and_saves_custom_executable_path(
+    monkeypatch, tmp_path
+):
+    model_dir = str(tmp_path / "models")
+    release_dir = tmp_path / "llama.cpp" / "build" / "bin" / "Release"
+    release_dir.mkdir(parents=True)
+    exe_name = "llama.exe" if runtime.os.name == "nt" else "llama"
+    executable = release_dir / exe_name
+    executable.write_bytes(b"llama")
+    executable.chmod(0o755)
+
+    saved = []
+    monkeypatch.setattr(runtime, "_auto_start", False)
+    monkeypatch.setattr(runtime, "_ctx_size", 8192)
+    monkeypatch.setattr(runtime, "_port", 18582)
+    monkeypatch.setattr(runtime, "_model_dir", model_dir)
+    monkeypatch.setattr(runtime, "_custom_executable_path", "")
+    monkeypatch.setattr(
+        runtime, "_model_directory_options", lambda: ([model_dir], model_dir)
+    )
+    monkeypatch.setattr(runtime, "_save_runtime_settings", lambda *args: saved.append(args))
+    monkeypatch.setattr(runtime, "_probe_llama_version", lambda _path: "custom-build")
+
+    with pytest.raises(ValueError, match="does not exist"):
+        runtime.update_runtime_settings(
+            custom_executable_path=str(tmp_path / "missing")
+        )
+    assert saved == []
+
+    custom_dir = str(tmp_path / "llama.cpp")
+    status = runtime.update_runtime_settings(custom_executable_path=f'"{custom_dir}"')
+
+    assert status["custom_executable_path"] == custom_dir
+    assert status["llama_source"] == "custom"
+    assert status["llama_available"] is True
+    assert status["llama_executable"] == str(executable.resolve())
+    assert saved[-1][-1] == custom_dir

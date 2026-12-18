@@ -18,6 +18,7 @@ const CTX_SIZE_SETTING = "OllamaImageList.LlamaCpp.CtxSize"
 const PORT_SETTING = "OllamaImageList.LlamaCpp.Port"
 const SERVER_LINK_SETTING = "OllamaImageList.LlamaCpp.ServerLink"
 const MODEL_DIR_SETTING = "OllamaImageList.LlamaCpp.ModelDir"
+const CUSTOM_EXECUTABLE_PATH_SETTING = "OllamaImageList.LlamaCpp.CustomExecutablePath"
 const DEFAULT_CTX_SIZE = 16384
 const MIN_CTX_SIZE = 512
 const MAX_CTX_SIZE = 1048576
@@ -33,6 +34,7 @@ type RuntimeSettingsUpdate = {
   ctx_size?: number
   port?: number
   model_dir?: string
+  custom_executable_path?: string
 }
 
 type RuntimeStatus = {
@@ -44,8 +46,9 @@ type RuntimeStatus = {
   model_dir: string
   model_dirs: string[]
   default_model_dir: string
+  custom_executable_path?: string
   llama_available: boolean
-  llama_source: "path" | "internal" | null
+  llama_source: "custom" | "path" | "internal" | null
   llama_executable: string | null
   llama_version: string | null
   running: boolean
@@ -66,6 +69,7 @@ let autoStartRevision = 0
 let ctxSizeRevision = 0
 let portRevision = 0
 let modelDirRevision = 0
+let customExecutablePathRevision = 0
 let settingUpdateQueue: Promise<void> = Promise.resolve()
 let latestStatus: RuntimeStatus | undefined
 let restartInProgress = false
@@ -108,16 +112,25 @@ async function updatePathStatus(app: ComfyApp, status: RuntimeStatus): Promise<v
   if (app.extensionManager.setting.get<string>(MODEL_DIR_SETTING) !== status.model_dir) {
     await setSettingFromBackend(app, MODEL_DIR_SETTING, status.model_dir)
   }
+  if (
+    status.custom_executable_path !== undefined &&
+    app.extensionManager.setting.get<string>(CUSTOM_EXECUTABLE_PATH_SETTING) !==
+      status.custom_executable_path
+  ) {
+    await setSettingFromBackend(app, CUSTOM_EXECUTABLE_PATH_SETTING, status.custom_executable_path)
+  }
   app.extensionManager.setting.set(SERVICE_STATE_SETTING, status.state)
   app.extensionManager.setting.set(
     PATH_STATUS_SETTING,
-    status.update_available
-      ? messages.internalUpdateAvailable
-      : status.llama_source === "path"
-        ? messages.pathAvailable
-        : status.llama_source === "internal"
-          ? messages.internalInstallAvailable
-          : messages.pathUnavailable,
+    status.llama_source === "custom"
+      ? messages.customAvailable
+      : status.update_available
+        ? messages.internalUpdateAvailable
+        : status.llama_source === "path"
+          ? messages.pathAvailable
+          : status.llama_source === "internal"
+            ? messages.internalInstallAvailable
+            : messages.pathUnavailable,
   )
   app.extensionManager.setting.set(EXECUTABLE_PATH_SETTING, status.llama_executable ?? "—")
   app.extensionManager.setting.set(LLAMA_VERSION_SETTING, status.llama_version ?? "—")
@@ -419,9 +432,11 @@ async function requestStatus(
     !("llama_available" in payload) ||
     typeof payload.llama_available !== "boolean" ||
     !("llama_source" in payload) ||
-    (payload.llama_source !== "path" &&
+    (payload.llama_source !== "custom" &&
+      payload.llama_source !== "path" &&
       payload.llama_source !== "internal" &&
       payload.llama_source !== null) ||
+    ("custom_executable_path" in payload && typeof payload.custom_executable_path !== "string") ||
     !("llama_executable" in payload) ||
     (typeof payload.llama_executable !== "string" && payload.llama_executable !== null) ||
     !("llama_version" in payload) ||
@@ -836,6 +851,62 @@ export function registerLlamaCppRuntimeSettings(app: ComfyApp, api: ComfyApi): v
             if (typeof oldValue === "string") {
               try {
                 await setSettingFromBackend(app, MODEL_DIR_SETTING, oldValue)
+              } catch {
+                // The original setting write has already been reported above.
+              }
+            }
+          }
+        },
+      },
+      {
+        id: CUSTOM_EXECUTABLE_PATH_SETTING as any,
+        category: [SETTINGS_PROJECT_NAME, "llama.cpp Daemon Config", "CustomExecutablePath"],
+        name: "External llama.cpp path",
+        tooltip:
+          "Optional path to an externally built llama.cpp executable (llama / llama-server) or build/repo directory (e.g. llama.cpp or build/bin/Release). Changing this while the internal server is running restarts it. Leave empty to use PATH or the internal install.",
+        type: "text",
+        defaultValue: "",
+        sortOrder: -30,
+        telemetry: { trackChanges: false },
+        attrs: {
+          placeholder: "Path to llama.cpp dir or executable",
+          style: { width: "26rem" },
+        },
+        async onChange(value, oldValue) {
+          if (syncingSettings.has(CUSTOM_EXECUTABLE_PATH_SETTING) || oldValue === undefined) return
+          if (typeof value !== "string") {
+            if (typeof oldValue === "string") {
+              await setSettingFromBackend(app, CUSTOM_EXECUTABLE_PATH_SETTING, oldValue)
+            }
+            return
+          }
+          const revision = ++customExecutablePathRevision
+          setupRevision += 1
+          try {
+            const update = settingUpdateQueue.then(() =>
+              requestStatus(api, { custom_executable_path: value }),
+            )
+            settingUpdateQueue = update.then(
+              () => undefined,
+              () => undefined,
+            )
+            const status = await update
+            if (revision !== customExecutablePathRevision) return
+            await updatePathStatus(app, status)
+          } catch (error) {
+            if (revision !== customExecutablePathRevision) return
+            const messages = getRuntimeMessages(
+              app.extensionManager.setting.get<string>(COMFY_LOCALE_SETTING),
+            )
+            app.extensionManager.toast.add({
+              severity: "error",
+              summary: messages.saveFailureSummary(PROJECT_NAME),
+              detail: error instanceof Error ? error.message : messages.unknownError,
+              life: 5000,
+            })
+            if (typeof oldValue === "string") {
+              try {
+                await setSettingFromBackend(app, CUSTOM_EXECUTABLE_PATH_SETTING, oldValue)
               } catch {
                 // The original setting write has already been reported above.
               }

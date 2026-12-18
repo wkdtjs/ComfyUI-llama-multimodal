@@ -1231,6 +1231,7 @@ def test_extension_registers_v3_node_schemas_and_models_route(monkeypatch):
         "prefill_profile",
         "n_ctx",
         "verbose",
+        "llama_cpp_path",
     ]
     runtime_session_inputs = {
         field.name: field for field in create_runtime_session_schema.inputs

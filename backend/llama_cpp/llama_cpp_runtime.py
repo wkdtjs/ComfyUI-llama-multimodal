@@ -71,6 +71,7 @@ _auto_start = False
 _ctx_size = _DEFAULT_CTX_SIZE
 _port = _DEFAULT_PORT
 _model_dir: str | None = None
+_custom_executable_path = ""
 _active_port: int | None = None
 _state = "stopped"
 _start_attempted = False
@@ -88,6 +89,23 @@ _download_thread: Thread | None = None
 _CONFIG_DIRECTORY_ERROR = (
     "This ComfyUI version does not provide the protected system user directory "
     "API; internal llama.cpp settings are unavailable."
+)
+_CUSTOM_EXECUTABLE_SEARCH_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    (),
+    ("build", "bin", "Release"),
+    ("build", "bin", "RelWithDebInfo"),
+    ("build", "bin", "MinSizeRel"),
+    ("build", "bin", "Debug"),
+    ("build", "bin"),
+    ("bin", "Release"),
+    ("bin", "RelWithDebInfo"),
+    ("bin", "MinSizeRel"),
+    ("bin", "Debug"),
+    ("bin",),
+    ("Release",),
+    ("RelWithDebInfo",),
+    ("MinSizeRel",),
+    ("Debug",),
 )
 
 
@@ -146,6 +164,70 @@ def _wait_for_owned_server_ready(process: ScopedProcess, port: int) -> None:
     )
 
 
+def _strip_wrapping_quotes(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _server_subcommand(executable: str) -> tuple[str, ...]:
+    """Return ('server',) for unified llama CLI or () for standalone llama-server."""
+    return () if Path(executable).stem.casefold() == "llama-server" else ("server",)
+
+
+def _is_usable_executable_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if os.name == "nt":
+        return path.suffix.casefold() == ".exe"
+    return os.access(path, os.X_OK)
+
+
+def resolve_custom_llama_executable(raw_path: str) -> str:
+    """Resolve an external llama.cpp executable path or build/source directory."""
+    if not isinstance(raw_path, str):
+        raise ValueError("llama.cpp path must be a string.")
+    cleaned = _strip_wrapping_quotes(raw_path)
+    if not cleaned:
+        raise ValueError("llama.cpp path cannot be empty.")
+
+    candidate = Path(cleaned).expanduser()
+    if not candidate.exists():
+        raise ValueError(f"Configured llama.cpp path does not exist: {cleaned}")
+
+    if candidate.is_file():
+        if not _is_usable_executable_file(candidate):
+            requirement = (
+                "a .exe file" if os.name == "nt" else "an executable file"
+            )
+            raise ValueError(
+                f"Configured llama.cpp path must be {requirement}: {cleaned}"
+            )
+        return str(candidate.resolve())
+
+    if candidate.is_dir():
+        executable_names = (
+            ("llama.exe", "llama-server.exe")
+            if os.name == "nt"
+            else ("llama", "llama-server")
+        )
+        for subdir_parts in _CUSTOM_EXECUTABLE_SEARCH_SUBDIRS:
+            for name in executable_names:
+                entry = candidate.joinpath(*subdir_parts, name)
+                if _is_usable_executable_file(entry):
+                    return str(entry.resolve())
+        expected = " or ".join(executable_names)
+        raise ValueError(
+            f"Could not find {expected} under {cleaned} "
+            "(checked directory root and standard build/bin output folders)."
+        )
+
+    raise ValueError(
+        f"Configured llama.cpp path must be a file or directory: {cleaned}"
+    )
+
+
 def start_owned_llama_server(
     executable: str,
     server_args: list[str],
@@ -157,7 +239,7 @@ def start_owned_llama_server(
     port = _ephemeral_loopback_port()
     command = [
         executable,
-        "server",
+        *_server_subcommand(executable),
         "--host",
         "127.0.0.1",
         "--port",
@@ -349,6 +431,11 @@ def _path_llama_executable() -> str | None:
 def _resolve_llama_executable(
     selection: dict[str, Any] | None = None,
 ) -> tuple[str | None, str | None]:
+    if _custom_executable_path:
+        try:
+            return resolve_custom_llama_executable(_custom_executable_path), "custom"
+        except ValueError:
+            return None, None
     executable = _path_llama_executable()
     if executable:
         return executable, "path"
@@ -387,23 +474,23 @@ def _model_directory_options() -> tuple[list[str], str]:
 
 def _load_runtime_settings(
     model_dirs: list[str], default_model_dir: str
-) -> tuple[bool, int, int, str]:
+) -> tuple[bool, int, int, str, str]:
     global _last_error
     try:
         data = json.loads(_config_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir
+        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir, ""
     except RuntimeError as exc:
         _last_error = str(exc)
         _logger.error("Internal llama.cpp configuration is unavailable: %s", exc)
-        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir
+        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir, ""
     except (OSError, json.JSONDecodeError) as exc:
         _last_error = f"Could not read internal llama.cpp settings: {exc}"
         _logger.warning("Could not read internal llama.cpp settings: %s", exc)
-        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir
+        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir, ""
     if not isinstance(data, dict):
         _logger.warning("Internal llama.cpp settings must be a JSON object.")
-        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir
+        return False, _DEFAULT_CTX_SIZE, _DEFAULT_PORT, default_model_dir, ""
     ctx_size = data.get("ctx_size", _DEFAULT_CTX_SIZE)
     if not _valid_ctx_size(ctx_size):
         _logger.warning("Ignoring invalid context size in internal llama.cpp settings.")
@@ -421,11 +508,29 @@ def _load_runtime_settings(
     if resolved_model_dir is None:
         _logger.warning("Ignoring unavailable LLM model directory in settings.")
         resolved_model_dir = default_model_dir
-    return data.get("auto_start") is True, ctx_size, port, resolved_model_dir
+    raw_executable_path = data.get("custom_executable_path", "")
+    if isinstance(raw_executable_path, str):
+        custom_executable_path = _strip_wrapping_quotes(raw_executable_path)
+    else:
+        _logger.warning(
+            "Ignoring invalid custom_executable_path in internal llama.cpp settings."
+        )
+        custom_executable_path = ""
+    return (
+        data.get("auto_start") is True,
+        ctx_size,
+        port,
+        resolved_model_dir,
+        custom_executable_path,
+    )
 
 
 def _save_runtime_settings(
-    auto_start: bool, ctx_size: int, port: int, model_dir: str
+    auto_start: bool,
+    ctx_size: int,
+    port: int,
+    model_dir: str,
+    custom_executable_path: str = "",
 ) -> None:
     path = _config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -436,6 +541,7 @@ def _save_runtime_settings(
                 "ctx_size": ctx_size,
                 "port": port,
                 "model_dir": model_dir,
+                "custom_executable_path": custom_executable_path,
             },
             indent=2,
         )
@@ -458,6 +564,11 @@ def _probe_llama_version(executable: str | None) -> str | None:
     _version_probe_executable = executable
     _llama_version = None
     try:
+        probe_env = (
+            _llama_child_environment(Path(executable), internal=True)
+            if sys.platform == "linux" and os.path.sep in executable
+            else None
+        )
         result = subprocess.run(
             [executable, "--version"],
             stdin=subprocess.DEVNULL,
@@ -468,6 +579,7 @@ def _probe_llama_version(executable: str | None) -> str | None:
             timeout=_VERSION_PROBE_TIMEOUT,
             check=True,
             shell=False,
+            env=probe_env,
         )
         lines = (result.stdout + "\n" + result.stderr).splitlines()
         version_line = next(
@@ -808,6 +920,15 @@ def _start_runtime_download() -> str:
     with _download_lock:
         if _download_state in {"downloading", "installing"}:
             raise RuntimeError("A llama.cpp download is already in progress.")
+        if _custom_executable_path:
+            try:
+                resolve_custom_llama_executable(_custom_executable_path)
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError(
+                    "An external llama.cpp executable is already configured."
+                )
         if _path_llama_executable():
             raise RuntimeError("A llama executable is already available in PATH.")
         selection = _current_release_selection()
@@ -931,11 +1052,18 @@ def _start_locked(*, repair_model_dir: bool = True) -> None:
     _active_port = None
     _last_error = None
 
-    executable = _llama_executable()
-    executable_source = "path" if _path_llama_executable() == executable else "internal"
+    executable, executable_source = _resolve_llama_executable()
     if executable is None:
         _state = "failed"
-        _last_error = "'llama' executable was not found in PATH."
+        if _custom_executable_path:
+            try:
+                resolve_custom_llama_executable(_custom_executable_path)
+            except ValueError as exc:
+                _last_error = str(exc)
+            else:
+                _last_error = "Configured llama.cpp executable could not be resolved."
+        else:
+            _last_error = "'llama' executable was not found in PATH."
         _logger.warning("Internal llama.cpp auto-start failed: %s", _last_error)
         return
 
@@ -952,13 +1080,15 @@ def _start_locked(*, repair_model_dir: bool = True) -> None:
                     f"Configured LLM models directory is unavailable: {_model_dir}"
                 )
             _model_dir = default_model_dir
-            _save_runtime_settings(_auto_start, _ctx_size, _port, _model_dir)
+            _save_runtime_settings(
+                _auto_start, _ctx_size, _port, _model_dir, _custom_executable_path
+            )
             models_dir_path = default_model_dir
         models_dir = Path(models_dir_path)
         models_dir.mkdir(parents=True, exist_ok=True)
         command = [
             executable,
-            "server",
+            *_server_subcommand(executable),
             "--host",
             "127.0.0.1",
             "--port",
@@ -977,7 +1107,7 @@ def _start_locked(*, repair_model_dir: bool = True) -> None:
             "3",
         ]
         child_environment = _llama_child_environment(
-            Path(executable), internal=executable_source == "internal"
+            Path(executable), internal=executable_source in {"internal", "custom"}
         )
         process = _start_supervisor(command, child_environment)
         _process = process
@@ -1010,12 +1140,16 @@ def _start_locked(*, repair_model_dir: bool = True) -> None:
 
 
 def initialize_llama_cpp_runtime() -> None:
-    global _auto_start, _ctx_size, _port, _model_dir
+    global _auto_start, _ctx_size, _port, _model_dir, _custom_executable_path
     with _lock:
         model_dirs, default_model_dir = _model_directory_options()
-        _auto_start, _ctx_size, _port, _model_dir = _load_runtime_settings(
-            model_dirs, default_model_dir
-        )
+        (
+            _auto_start,
+            _ctx_size,
+            _port,
+            _model_dir,
+            _custom_executable_path,
+        ) = _load_runtime_settings(model_dirs, default_model_dir)
         if _auto_start:
             _start_locked()
 
@@ -1032,7 +1166,14 @@ def _runtime_status_locked() -> dict[str, Any]:
         download_support_error = str(exc)
     update_available = False
     current_internal_executable: str | None = None
-    if path_executable is not None:
+    if _custom_executable_path:
+        try:
+            executable = resolve_custom_llama_executable(_custom_executable_path)
+            llama_source: str | None = "custom"
+        except ValueError:
+            executable = None
+            llama_source = None
+    elif path_executable is not None:
         executable = path_executable
         llama_source = "path"
     elif selection is not None:
@@ -1089,6 +1230,7 @@ def _runtime_status_locked() -> dict[str, Any]:
         "llama_executable": executable,
         "llama_source": llama_source,
         "llama_path_executable": path_executable,
+        "custom_executable_path": _custom_executable_path,
         "llama_version": llama_version,
         "update_available": update_available,
         "download_supported": selection is not None,
@@ -1119,15 +1261,22 @@ def update_runtime_settings(
     ctx_size: int | None = None,
     port: int | None = None,
     model_dir: str | None = None,
+    custom_executable_path: str | None = None,
 ) -> dict[str, Any]:
-    global _auto_start, _ctx_size, _port, _model_dir
+    global _auto_start, _ctx_size, _port, _model_dir, _custom_executable_path
     with _lock:
         previous_auto_start = _auto_start
-        previous_launch_config = (_ctx_size, _port, _model_dir)
+        previous_launch_config = (
+            _ctx_size,
+            _port,
+            _model_dir,
+            _custom_executable_path,
+        )
         next_auto_start = _auto_start if auto_start is None else auto_start
         next_ctx_size = _ctx_size if ctx_size is None else ctx_size
         next_port = _port if port is None else port
         next_model_dir = _model_dir
+        next_custom_executable_path = _custom_executable_path
         if model_dir is not None:
             model_dirs, _default_model_dir = _model_directory_options()
             next_model_dir = resolve_llm_model_directory(model_dir, model_dirs)
@@ -1135,22 +1284,32 @@ def update_runtime_settings(
                 raise ValueError(
                     "model_dir must be one of the available LLM directories."
                 )
+        if custom_executable_path is not None:
+            next_custom_executable_path = _strip_wrapping_quotes(custom_executable_path)
+            if next_custom_executable_path:
+                resolve_custom_llama_executable(next_custom_executable_path)
         if next_model_dir is None:
             _model_dirs, next_model_dir = _model_directory_options()
         assert next_model_dir is not None
         _save_runtime_settings(
-            next_auto_start, next_ctx_size, next_port, next_model_dir
-        )
-        _auto_start, _ctx_size, _port, _model_dir = (
             next_auto_start,
             next_ctx_size,
             next_port,
             next_model_dir,
+            next_custom_executable_path,
+        )
+        _auto_start, _ctx_size, _port, _model_dir, _custom_executable_path = (
+            next_auto_start,
+            next_ctx_size,
+            next_port,
+            next_model_dir,
+            next_custom_executable_path,
         )
         launch_config_changed = previous_launch_config != (
             next_ctx_size,
             next_port,
             next_model_dir,
+            next_custom_executable_path,
         )
         if not next_auto_start:
             _stop_locked()
@@ -1236,19 +1395,25 @@ async def update_runtime_endpoint(request: Any):
     if (
         not isinstance(data, dict)
         or not data
-        or data.keys() - {"auto_start", "ctx_size", "port", "model_dir"}
+        or data.keys()
+        - {"auto_start", "ctx_size", "port", "model_dir", "custom_executable_path"}
         or ("auto_start" in data and not isinstance(data["auto_start"], bool))
         or ("ctx_size" in data and not _valid_ctx_size(data["ctx_size"]))
         or ("port" in data and not _valid_port(data["port"]))
         or ("model_dir" in data and not isinstance(data["model_dir"], str))
+        or (
+            "custom_executable_path" in data
+            and not isinstance(data["custom_executable_path"], str)
+        )
     ):
         return web.json_response(
             {
                 "error": (
                     "Provide auto_start as a boolean, ctx_size as an integer "
                     f"from {_MIN_CTX_SIZE} to {_MAX_CTX_SIZE}, port as an "
-                    f"integer from {_MIN_PORT} to {_MAX_PORT}, and/or model_dir "
-                    "as an available LLM directory."
+                    f"integer from {_MIN_PORT} to {_MAX_PORT}, model_dir as an "
+                    "available LLM directory, and/or custom_executable_path as "
+                    "a string path."
                 )
             },
             status=400,
@@ -1260,6 +1425,7 @@ async def update_runtime_endpoint(request: Any):
             ctx_size=data.get("ctx_size"),
             port=data.get("port"),
             model_dir=data.get("model_dir"),
+            custom_executable_path=data.get("custom_executable_path"),
         )
         return web.json_response(status)
     except ValueError as exc:
@@ -1330,6 +1496,7 @@ __all__ = [
     "get_runtime_status",
     "initialize_llama_cpp_runtime",
     "register_runtime_routes",
+    "resolve_custom_llama_executable",
     "restart_runtime",
     "restart_runtime_endpoint",
     "runtime_status_endpoint",
